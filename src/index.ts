@@ -1,80 +1,57 @@
 /**
- * Garmin Connect MCP server on Cloudflare Workers.
+ * Garmin Connect MCP server on Cloudflare Workers — single-owner token mode.
  *
- * - /mcp        Streamable HTTP MCP endpoint, protected by OAuth 2.1.
- * - /authorize  Consent page where the owner approves an MCP client, behind
- *               Cloudflare Access.
- * - OAuth metadata, token, registration and revocation endpoints are served by
- *   OAuthProvider.
+ * Fork change: the original OAuth 2.1 + Cloudflare Access gate needs a Zero
+ * Trust plan (which asks for a payment card). This fork protects /mcp with one
+ * long random secret, MCP_TOKEN, instead:
+ *   - preferred: header `Authorization: Bearer <MCP_TOKEN>` on https://<host>/mcp
+ *   - fallback (for clients that cannot send headers): https://<host>/mcp/<MCP_TOKEN>
+ * Anything else gets 404, so the endpoint does not reveal itself.
+ * The Garmin key stays a Worker secret and is never returned or logged.
  */
-import { OAuthProvider, insufficientScope, type OAuthResourceContext } from "@cloudflare/workers-oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
 import { env } from "cloudflare:workers";
-import { SCOPE, handleAuthorize } from "./auth/authorize";
-import { SERVER_INFO, createServer } from "./mcp/server";
+import { createServer } from "./mcp/server";
 
 const MCP_ROUTE = "/mcp";
-const DAY_S = 86_400;
-
 const mcpHandler = createMcpHandler(() => createServer(env), { route: MCP_ROUTE });
 
-const apiHandler = {
-  fetch(request: Request, env: Env, ctx: ExecutionContext) {
-    const { auth } = ctx as OAuthResourceContext<unknown>;
-    if (!auth.scope.includes(SCOPE)) return insufficientScope(auth, [SCOPE]);
-    return mcpHandler(request, env, ctx);
-  },
-};
-
-const defaultHandler = {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
-    const url = new URL(request.url);
-    if (url.pathname === "/authorize") return handleAuthorize(request, env, ctx);
-    if (url.pathname === "/" && request.method === "GET") {
-      return Response.json({
-        name: SERVER_INFO.title,
-        version: SERVER_INFO.version,
-        mcp: `${url.origin}${MCP_ROUTE}`,
-      });
-    }
-    return new Response("Not found", { status: 404 });
-  },
-};
-
-/**
- * The OAuth resource must be this server's exact public URL. Deriving it from
- * the request origin lets the same Worker serve workers.dev, a custom domain and
- * `wrangler dev` without configuration; tokens stay bound to the origin that
- * issued them.
- */
-const providers = new Map<string, OAuthProvider<Env>>();
-
-function providerFor(origin: string): OAuthProvider<Env> {
-  let provider = providers.get(origin);
-  if (!provider) {
-    provider = new OAuthProvider<Env>({
-      apiRoute: MCP_ROUTE,
-      apiHandler,
-      defaultHandler,
-      authorizeEndpoint: "/authorize",
-      tokenEndpoint: "/token",
-      clientRegistrationEndpoint: "/register",
-      clientIdMetadataDocumentEnabled: true,
-      scopesSupported: [SCOPE, "offline_access"],
-      requiredScopes: [SCOPE],
-      resourceMetadata: { resource: `${origin}${MCP_ROUTE}`, resource_name: SERVER_INFO.title },
-      accessTokenTTL: 3600,
-      // Clients stay connected while used at least once a month, for up to a year.
-      refreshTokenTTL: 365 * DAY_S,
-      refreshTokenIdleTTL: 30 * DAY_S,
-    });
-    providers.set(origin, provider);
-  }
-  return provider;
+async function digest(value: string): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
 }
 
+/** Constant-time comparison of two secrets (compares their SHA-256 hashes). */
+async function sameSecret(a: string, b: string): Promise<boolean> {
+  const [x, y] = await Promise.all([digest(a), digest(b)]);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+
+const notFound = () => new Response("Not found", { status: 404 });
+
 export default {
-  fetch(request, env, ctx) {
-    return providerFor(new URL(request.url).origin).fetch(request, env, ctx);
+  async fetch(request, env, ctx) {
+    const expected = env.MCP_TOKEN;
+    // Fail closed: without a long token configured, nothing is served.
+    if (!expected || expected.length < 32) return new Response("Server not configured", { status: 503 });
+
+    const url = new URL(request.url);
+    let presented = "";
+    if (url.pathname === MCP_ROUTE) {
+      const header = request.headers.get("Authorization") ?? "";
+      if (header.startsWith("Bearer ")) presented = header.slice(7).trim();
+    } else if (url.pathname.startsWith(`${MCP_ROUTE}/`)) {
+      presented = decodeURIComponent(url.pathname.slice(MCP_ROUTE.length + 1));
+    } else {
+      return notFound();
+    }
+    if (!presented || !(await sameSecret(presented, expected))) return notFound();
+
+    // Hand the MCP handler a clean request on /mcp (token removed from the path).
+    url.pathname = MCP_ROUTE;
+    const forwarded = new Request(url.toString(), request);
+    forwarded.headers.delete("Authorization");
+    return mcpHandler(forwarded, env, ctx);
   },
 } satisfies ExportedHandler<Env>;
