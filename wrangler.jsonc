@@ -21,10 +21,9 @@
     // IANA time zone used to resolve "today" when a date is omitted
     "TIMEZONE": "Europe/Madrid"
   },
-  // ACCESS_AUD: audience tag of the Cloudflare Access application that
-  // protects /authorize.
+  // MCP_TOKEN: long random secret that protects /mcp (this fork's gate).
   "secrets": {
-    "required": ["GARMIN_API_KEY", "ACCESS_AUD"]
+    "required": ["GARMIN_API_KEY", "MCP_TOKEN"]
   },
   // `wrangler dev` simulates Access with this identity; set ACCESS_AUD to the
   // same aud in .env.
